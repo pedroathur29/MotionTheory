@@ -1,12 +1,16 @@
 import * as THREE from 'three'
 import { type Pose, type View, anchors, createPose, echoScale, formation, frameOf, frameU, pose, trajectoryPoints } from '../engine/choreography'
+import { frameAt, nightAt } from '../engine/frame'
 import type { Journey } from '../engine/journey'
 import { clamp, damp, easeInOut, easeOut, lerp, range, vec3 } from '../engine/math'
 import { type PathFn, makePath } from '../engine/path'
 import { floorFragment, floorVertex, formFragment, formVertex, shadowFragment, shadowVertex, trailFragment, trailVertex } from './shaders'
 
 const CERAMIC = new THREE.Color('#f3f0ea')
-const COBALT = new THREE.Color('#2340ff')
+// a quieter cobalt for every day; the full one only for the flood
+const COBALT = new THREE.Color('#4c64e0')
+const INTENSE = new THREE.Color('#2340ff')
+const NIGHT_LINE = new THREE.Color('#93a2ff')
 const FOV = 30
 const DISTANCE = 10
 
@@ -67,7 +71,6 @@ class PathCurve extends THREE.Curve<THREE.Vector3> {
 
 export interface StageOptions {
   coarse: boolean
-  reduced: boolean
 }
 
 /** One body, one line, one shadow, and the body's echoes. */
@@ -79,6 +82,14 @@ export class Stage {
   private echoes: THREE.InstancedMesh<THREE.SphereGeometry, THREE.ShaderMaterial>
   private trail: THREE.Mesh<THREE.BufferGeometry, THREE.ShaderMaterial>
   private pluck = 0
+  /** the pointer as the wave feels it: unhurried */
+  private soft = vec3()
+  // the pull on the form, as a loose spring
+  private tug = new THREE.Vector2()
+  private tugV = new THREE.Vector2()
+  private wasGrabbed = false
+  private ripple = 0
+  private rippleT = 0
   private shadow: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>
   private floor: THREE.Mesh<THREE.PlaneGeometry, THREE.ShaderMaterial>
 
@@ -106,6 +117,7 @@ export class Stage {
   private framePos = new THREE.Vector3()
 
   private intro = 0
+  private frameH = 1
   private introStart = -1
   private dpr: number
   private maxDpr: number
@@ -119,11 +131,13 @@ export class Stage {
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       alpha: true,
-      antialias: !opts.coarse,
+      antialias: true,
       powerPreference: 'high-performance',
     })
     this.renderer.setClearColor(0x000000, 0)
-    this.maxDpr = Math.min(window.devicePixelRatio || 1, opts.coarse ? 1.75 : 2)
+    const native = window.devicePixelRatio || 1
+    // on a plain screen, draw a little larger than shown: cleaner edges
+    this.maxDpr = Math.min(opts.coarse ? native : Math.max(native, 1.5), 2)
     this.dpr = this.maxDpr
     this.renderer.setPixelRatio(this.dpr)
     this.camera.position.set(0, 0, DISTANCE)
@@ -140,8 +154,12 @@ export class Stage {
       uHover: { value: 0 },
       uStretchDir: { value: new THREE.Vector3(0, 1, 0) },
       uStretch: { value: 0 },
+      uPullDir: { value: new THREE.Vector3(0, 1, 0) },
+      uPull: { value: 0 },
+      uRipple: { value: 0 },
+      uRippleT: { value: 0 },
       uCeramic: { value: CERAMIC },
-      uInkColor: { value: COBALT },
+      uInkColor: { value: COBALT.clone() },
       uInk: { value: 1 },
       uLight: { value: new THREE.Vector3(-0.45, 0.78, 0.55) },
       uOpacity: { value: 1 },
@@ -167,8 +185,8 @@ export class Stage {
         vertexShader: trailVertex,
         fragmentShader: trailFragment,
         uniforms: {
-          uColor: { value: COBALT },
-          uDeep: { value: new THREE.Color('#0c1880') },
+          uColor: { value: COBALT.clone() },
+          uDeep: { value: new THREE.Color('#2a3794') },
           uHead: { value: 0 },
           uTail: { value: 0 },
           uWidth: { value: 0.02 },
@@ -222,22 +240,23 @@ export class Stage {
     const w = document.documentElement.clientWidth
     const h = window.innerHeight
     this.renderer.setSize(w, h, false)
-    this.camera.aspect = w / h
+    const f = frameAt(1)
+    this.camera.aspect = f.aspect
     this.camera.updateProjectionMatrix()
     const H = Math.tan(THREE.MathUtils.degToRad(FOV / 2)) * DISTANCE
     const W = H * this.camera.aspect
-    const portrait = this.camera.aspect < 0.9
-    this.view = { ...this.view, W, H, portrait, s0: Math.min(0.36 * H, 0.62 * W) }
+    const portrait = f.portrait
+    this.view = { ...this.view, W, H, portrait, s0: Math.min(0.48 * H, 0.62 * W) }
 
     this.path = makePath(trajectoryPoints(this.view))
     this.trail.geometry.dispose()
     this.trail.geometry = strokeGeometry(new PathCurve(this.path), this.opts.coarse ? 360 : 640, this.opts.coarse ? 6 : 10)
-    this.trail.material.uniforms.uWidth.value = (portrait ? 0.011 : 0.0105) * H
+    this.trail.material.uniforms.uWidth.value = (portrait ? 0.015 : 0.0135) * H
     this.trail.material.uniforms.uReach.value = (portrait ? 0.3 : 0.2) * H
 
     const a = anchors(this.view)
     this.floor.geometry.dispose()
-    this.floor.geometry = new THREE.PlaneGeometry(1, 0.0045 * H, 160, 1)
+    this.floor.geometry = new THREE.PlaneGeometry(1, 0.0075 * H, 160, 1)
     this.floor.position.set(0, a.floor, 0)
     this.floor.scale.x = 1.84 * W
   }
@@ -258,9 +277,19 @@ export class Stage {
     return out
   }
 
+  /** Slide the lens so the composition sits in the area the words leave free. */
+  private aim(J: number) {
+    const f = frameAt(J)
+    this.camera.setViewOffset(f.w, f.h, f.w / 2 - f.cx, f.h / 2 - f.cy, f.fullW, f.fullH)
+    // setViewOffset derives the aspect from the frame: it is the same at every J
+    this.view.bleed = f.bleed
+    this.view.stretch = f.stretch
+    this.frameH = f.h
+  }
+
   /** World radius for a radius in CSS px at z = 0. */
   pxToWorld(px: number) {
-    return (px * 2 * this.view.H) / window.innerHeight
+    return (px * 2 * this.view.H) / this.frameH
   }
 
   start(time: number) {
@@ -274,7 +303,7 @@ export class Stage {
   update(j: Journey, dot: { pos: { x: number; y: number; z: number }; r: number } | null) {
     const dt = j.dt
     const time = j.time
-    const reduced = this.opts.reduced
+    const reduced = j.reduced
     const v = this.view
 
     // ---- camera: a breath of parallax, gone when the journey comes to rest
@@ -283,15 +312,16 @@ export class Stage {
     this.camera.position.x = damp(this.camera.position.x, j.pointer.x * 0.22 * par, 3, dt)
     this.camera.position.y = damp(this.camera.position.y, j.pointer.y * 0.12 * par, 3, dt)
     this.camera.lookAt(0, 0, 0)
+    this.aim(j.J)
     this.camera.updateMatrixWorld()
     this.ndcToWorld(j.pointer.x, j.pointer.y, this.pointerWorld)
 
     // ---- where the body should be
-    const target = pose(j.J, time, v, this.pointerWorld, j.presence, this.path, dot, this.target, reduced ? 0 : j.charge)
+    const target = pose(j.J, time, v, j.J > 4.9 && j.J < 6.2 ? this.soft : this.pointerWorld, j.presence, this.path, dot, this.target, j.fall)
 
     // ---- intro: a point grows into a body
     if (this.introStart >= 0) {
-      this.intro = reduced ? 1 : clamp((time - this.introStart) / 2.4)
+      this.intro = reduced ? 1 : Math.max(this.intro, clamp((time - this.introStart) / 2.4))
     }
     const grow = easeInOut(this.intro)
     const dotR = this.pxToWorld(7)
@@ -332,7 +362,7 @@ export class Stage {
     this.amp = reduced ? target.amp * grow : damp(this.amp, target.amp * grow, 3, dt)
 
     if (!reduced) {
-      this.form.rotation.y += dt * 0.12 * settle
+      this.form.rotation.y += dt * 0.12 * settle * (1 - 0.5 * target.merge)
       this.form.rotation.x = Math.sin(time * 0.21) * 0.25 * settle
     }
 
@@ -340,9 +370,13 @@ export class Stage {
     const speed = this.vel.length()
     const squash = reduced ? 0 : target.squash
     this.tmpQ.copy(this.form.quaternion).invert()
-    if (squash > 0.01) {
-      this.stretch = damp(this.stretch, -0.42 * squash, 30, dt)
+    if (target.floor > 0.5) {
+      // one continuous curve: a little long while falling, flat on contact
+      const long = reduced ? 0 : clamp(speed * 0.02, 0, 0.14) * (1 - squash)
+      this.stretch = damp(this.stretch, long - 0.26 * squash, 18, dt)
       this.stretchDir.copy(this.up.set(0, 1, 0).applyQuaternion(this.tmpQ))
+      // the floor gives a little, and the squashed body stays in contact with it
+      this.form.position.y -= (0.22 * squash + Math.max(0, -this.stretch)) * this.scale
     } else {
       const ts2 = reduced ? 0 : clamp(speed * 0.045, 0, 0.42) * (1 - target.rest) * (1 - target.flood)
       this.stretch = damp(this.stretch, ts2, 10, dt)
@@ -350,9 +384,6 @@ export class Stage {
         this.stretchDir.lerp(this.tmpV.copy(this.vel).normalize().applyQuaternion(this.tmpQ), 1 - Math.exp(-12 * dt)).normalize()
       }
     }
-    // the floor gives a little, and the squashed body stays in contact with it
-    const dip = 0.28 * squash * this.scale
-    if (squash > 0.01) this.form.position.y -= dip + Math.max(0, -this.stretch) * this.scale
 
     // pointer relative to the body, in its own space (for press + hover)
     const fu = this.form.material.uniforms
@@ -368,11 +399,17 @@ export class Stage {
     fu.uFreq.value = target.freq
     fu.uSpeed.value = target.speed
     fu.uTwist.value = target.twist
-    fu.uPress.value = j.press * target.deform
-    fu.uHover.value = this.hover
+    // pressing no longer dents: the form is grabbed instead
+    fu.uPress.value = 0
+    fu.uHover.value = this.hover * (1 - target.flood)
     fu.uStretch.value = this.stretch
     ;(fu.uStretchDir.value as THREE.Vector3).copy(this.stretchDir)
     fu.uInk.value = this.ink
+    ;(fu.uInkColor.value as THREE.Color).copy(COBALT).lerp(INTENSE, easeInOut(clamp(target.flood * 1.4)))
+    j.nearLine = this.nearPath(this.pointerWorld, (v.portrait ? 0.3 : 0.2) * v.H * 1.4)
+
+    this.updatePull(j)
+    this.followWave(j)
 
     // ---- the line
     const tu = this.trail.material.uniforms
@@ -380,10 +417,14 @@ export class Stage {
     tu.uTail.value = target.trailTail
     // holding plucks the line; it rings on a moment after release
     const lineOn = target.trailHead > 0.02 && target.trailTail < 0.9 ? 1 : 0
-    this.pluck = reduced ? 0 : damp(this.pluck, j.press * lineOn, j.pressed ? 6 : 1.6, dt)
+    this.pluck = reduced ? (j.pressed ? lineOn : 0) : damp(this.pluck, j.press * lineOn, j.pressed ? 6 : 1.6, dt)
     tu.uPluck.value = this.pluck
     tu.uTime.value = time
-    tu.uPresence.value = reduced ? 0 : j.presence * lineOn
+    // night: the line and the ink brighten on the dark ground
+    const night = nightAt(j.J)
+    ;(tu.uColor.value as THREE.Color).copy(COBALT).lerp(NIGHT_LINE, night)
+    ;(fu.uInkColor.value as THREE.Color).lerp(INTENSE, night)
+    tu.uPresence.value = j.presence * lineOn
     ;(tu.uPointer.value as THREE.Vector3).set(this.pointerWorld.x, this.pointerWorld.y, 0)
     this.trail.visible = target.trailHead > 0.001 && target.trailTail < 0.999
 
@@ -394,7 +435,7 @@ export class Stage {
     const fl = this.floor.material.uniforms
     fl.uReveal.value = target.floor
     fl.uContact.value = (this.form.position.x - this.floor.position.x) / this.floor.scale.x
-    fl.uDip.value = dip
+    fl.uDip.value = 0.22 * squash * this.scale
     fl.uSpread.value = (this.scale * 1.6) / this.floor.scale.x
     this.floor.visible = target.floor > 0.001
 
@@ -412,6 +453,73 @@ export class Stage {
     this.frames++
   }
 
+  /** Grabbing: stiff while held, loose and ringing once let go. */
+  private updatePull(j: Journey) {
+    const dt = j.dt
+    const here = range(j.J, 5.95, 6.2) * (1 - range(j.J, 6.68, 6.78))
+    const on = j.grab.on && here > 0
+    const gx = on ? j.grab.x : 0
+    const gy = on ? j.grab.y : 0
+    if (j.reduced) {
+      this.tug.set(gx, gy)
+      this.tugV.set(0, 0)
+    } else {
+      const k = on ? 70 : 38
+      const c = 2 * (on ? 1 : 0.5) * Math.sqrt(k)
+      const steps = Math.max(1, Math.ceil(dt * 120))
+      const h = dt / steps
+      for (let i = 0; i < steps; i++) {
+        this.tugV.x += (k * (gx - this.tug.x) - c * this.tugV.x) * h
+        this.tugV.y += (k * (gy - this.tug.y) - c * this.tugV.y) * h
+        this.tug.x += this.tugV.x * h
+        this.tug.y += this.tugV.y * h
+      }
+    }
+    if (this.wasGrabbed && !on && !j.reduced) {
+      this.ripple = clamp(this.tug.length() / 1.2)
+      this.rippleT = 0
+    }
+    this.wasGrabbed = on
+    this.ripple = damp(this.ripple, 0, 1.3, dt)
+    this.rippleT += dt
+
+    const u = this.form.material.uniforms
+    const len = this.tug.length()
+    if (len > 0.01) {
+      this.tmpQ.copy(this.form.quaternion).invert()
+      ;(u.uPullDir.value as THREE.Vector3).set(this.tug.x, this.tug.y, len * 0.3).normalize().applyQuaternion(this.tmpQ)
+    }
+    u.uPull.value = len * here
+    u.uRipple.value = this.ripple * here
+    u.uRippleT.value = this.rippleT
+    // the whole body leans after the hand
+    this.form.position.x += this.tug.x * this.scale * 0.14 * here
+    this.form.position.y += this.tug.y * this.scale * 0.14 * here
+
+    const s = this.tmpV.copy(this.form.position).project(this.camera)
+    j.body.x = ((s.x + 1) / 2) * document.documentElement.clientWidth
+    j.body.y = ((1 - s.y) / 2) * window.innerHeight
+    j.body.r = (this.scale * this.frameH) / (2 * this.view.H)
+  }
+
+  /** One slow wave. The pointer lifts it gently, a beat behind the hand. */
+  private followWave(j: Journey) {
+    const l = j.reduced ? 30 : 2.2
+    this.soft.x = damp(this.soft.x, this.pointerWorld.x, l, j.dt)
+    this.soft.y = damp(this.soft.y, this.pointerWorld.y, l, j.dt)
+  }
+
+  private sample = vec3()
+
+  private nearPath(p: { x: number; y: number }, reach: number) {
+    for (let i = 0; i <= 80; i++) {
+      this.path(i / 80, this.sample)
+      const k = DISTANCE / (DISTANCE - this.sample.z)
+      if (Math.hypot(this.sample.x * k - p.x, this.sample.y * k - p.y) < reach) return true
+    }
+    return false
+  }
+
   private updateEchoes(j: Journey, t: Pose) {
     const v = this.view
     const n = v.echoes
@@ -421,7 +529,7 @@ export class Stage {
     const fs = (v.portrait ? 0.13 : 0.24) * v.s0
     const time = j.time
     const J = j.J
-    const reduced = this.opts.reduced
+    const reduced = j.reduced
     const a = this.tmpV
     let any = false
     const tgt = vec3()
@@ -446,16 +554,16 @@ export class Stage {
       }
       any = true
       this.path(uf, this.framePos)
-      const wave = formation(i, J, time, v, this.pointerWorld, j.presence * sp, tgt)
+      formation(i, J, time, v, this.soft, j.presence * sp, tgt)
       a.set(lerp(this.framePos.x, tgt.x, sp), lerp(this.framePos.y, tgt.y, sp), lerp(this.framePos.z, tgt.z, sp))
       a.lerp(this.form.position, m)
       // stills are exact; once they move, they move with a little lag
-      if (reduced || sp < 0.001) cur.copy(a)
+      if (reduced || sp < 0.001 || sp > 0.98) cur.copy(a)
       else cur.lerp(a, 1 - Math.exp(-(14 - d * 6) * j.dt))
       this.dummy.position.copy(cur)
       this.dummy.rotation.set(0, time * 0.3 + i, 0)
       const flash = 1 + 0.45 * Math.sin(Math.PI * pop) * (1 - sp)
-      const sWave = es * (0.78 + 0.36 * (wave * 0.5 + 0.5))
+      const sWave = es * 1.25
       const s = lerp(fs * flash, sWave, sp) * Math.min(1, pop * 1.4) * (1 - m * 0.6)
       this.dummy.scale.setScalar(s)
       this.dummy.updateMatrix()
@@ -479,8 +587,9 @@ export class Stage {
   private adapt(dt: number) {
     if (this.frames < 30) return
     this.slowFrames = dt > 1 / 42 ? this.slowFrames + 1 : Math.max(0, this.slowFrames - 1)
-    if (this.slowFrames > 45 && this.dpr > 1) {
-      this.dpr = Math.max(1, this.dpr - 0.25)
+    const least = Math.min(window.devicePixelRatio || 1, this.maxDpr)
+    if (this.slowFrames > 45 && this.dpr > least) {
+      this.dpr = Math.max(least, this.dpr - 0.25)
       this.renderer.setPixelRatio(this.dpr)
       this.slowFrames = 0
     }

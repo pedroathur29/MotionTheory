@@ -1,5 +1,6 @@
 import { CHAPTERS } from '../content'
 import { Fallback } from './fallback'
+import { measureFrame } from './frame'
 import { Journey } from './journey'
 import { vec3 } from './math'
 import { Overlay } from './overlay'
@@ -23,7 +24,17 @@ function hasWebGL() {
 /** Starts the experience. Returns a disposer. */
 export function boot(): () => void {
   const root = document.documentElement
-  const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  // the system preference rules until the visitor chooses otherwise
+  const system = window.matchMedia('(prefers-reduced-motion: reduce)')
+  const stored = () => {
+    try {
+      return localStorage.getItem('mt-motion')
+    } catch {
+      return null
+    }
+  }
+  const choice = stored()
+  const reduced = choice ? choice === 'reduced' : system.matches
   const coarse = window.matchMedia('(pointer: coarse)').matches
   root.classList.toggle('is-reduced', reduced)
 
@@ -69,14 +80,14 @@ export function boot(): () => void {
   // the cursor is the point
   const cursor = document.querySelector<HTMLElement>('.cursor')
   const cur = { x: -100, y: -100, vx: 0, vy: 0, on: false, hot: 0 }
-  const useCursor = !!cursor && !coarse && !reduced && window.matchMedia('(pointer: fine)').matches
-  if (useCursor) root.classList.add('has-cursor')
+  const useCursor = !!cursor && !coarse && window.matchMedia('(pointer: fine)').matches
+  if (useCursor) root.classList.toggle('has-cursor', !reduced)
   const onMove = (e: PointerEvent) => {
     if (e.pointerType !== 'mouse') return
     cur.on = true
     const hot = (e.target as HTMLElement | null)?.closest?.('button, a')
     // the hold control has its own ring: there the cursor stays a point
-    cur.hot = hot && !hot.matches('[data-hold]') ? 1 : 0
+    cur.hot = hot && !hot.matches('[data-hold], [data-grab]') ? 1 : 0
     if (cursor) {
       cursor.dataset.x = String(e.clientX)
       cursor.dataset.y = String(e.clientY)
@@ -104,6 +115,7 @@ export function boot(): () => void {
   }
 
   const onResize = () => {
+    measureFrame()
     stage?.resize()
     journey.measure()
   }
@@ -111,6 +123,10 @@ export function boot(): () => void {
 
   const reveal = () => {
     if (disposed) return
+    measureFrame()
+    stage?.resize()
+    journey.measure()
+    onHash()
     stage?.start?.(journey.time)
     root.classList.add('is-entering')
     root.classList.remove('is-loading')
@@ -124,7 +140,7 @@ export function boot(): () => void {
       .then(([{ Stage }]) => {
         if (disposed) return
         try {
-          stage = new Stage(canvas, { coarse, reduced })
+          stage = new Stage(canvas, { coarse })
         } catch {
           useFallback()
         }
@@ -157,26 +173,107 @@ export function boot(): () => void {
     useFallback()
   })
 
+  // reduce motion
+  const motion = document.querySelector<HTMLButtonElement>('[data-motion]')
+  const setReduced = (v: boolean) => {
+    journey.reduced = v
+    root.classList.toggle('is-reduced', v)
+    if (useCursor) root.classList.toggle('has-cursor', !v)
+    motion?.setAttribute('aria-pressed', String(v))
+  }
+  setReduced(reduced)
+  const onSystem = () => {
+    if (!stored()) setReduced(system.matches)
+  }
+  system.addEventListener('change', onSystem)
+
   // navigation
+  const indexOf = (hash: string) => CHAPTERS.findIndex((c) => `#${c.id}` === hash)
+  const onHash = () => {
+    const i = indexOf(window.location.hash)
+    if (i >= 0) journey.goto(i)
+  }
+  window.addEventListener('hashchange', onHash)
   const onClick = (e: MouseEvent) => {
-    const t = (e.target as HTMLElement).closest<HTMLElement>('[data-goto]')
-    if (t) journey.goto(Number(t.dataset.goto))
+    const t = (e.target as HTMLElement).closest<HTMLElement>('[data-goto], [data-demo], [data-motion]')
+    if (!t) return
+    if (t.dataset.demo) journey.play(t.dataset.demo as 'sweep' | 'pull')
+    else if (t === motion) {
+      const v = !journey.reduced
+      try {
+        localStorage.setItem('mt-motion', v ? 'reduced' : 'full')
+      } catch {
+        // private mode: the choice lasts for this visit
+      }
+      setReduced(v)
+    } else {
+      const i = Number(t.dataset.goto)
+      journey.goto(i)
+      history.replaceState(null, '', i ? `#${CHAPTERS[i].id}` : window.location.pathname)
+      // from the keyboard, carry focus to the chapter that was asked for
+      if (e.detail === 0) {
+        document.querySelector<HTMLElement>(`[data-chapter="${CHAPTERS[i].id}"] [data-heading]`)?.focus({ preventScroll: true })
+      }
+    }
   }
   document.addEventListener('click', onClick)
 
-  // the hold-to-press control, for keyboards
-  const hold = document.querySelector<HTMLButtonElement>('[data-hold]')
+  // grab the form and pull it
+  const grab = document.querySelector<HTMLButtonElement>('[data-grab]')
+  let from: { x: number; y: number; r: number } | null = null
+  grab?.addEventListener('pointerdown', (e) => {
+    from = { x: e.clientX, y: e.clientY, r: Math.max(60, journey.body.r) }
+    grab.setPointerCapture(e.pointerId)
+    journey.pull(0, 0)
+  })
+  grab?.addEventListener('pointermove', (e) => {
+    if (from) journey.pull((e.clientX - from.x) / from.r, (from.y - e.clientY) / from.r)
+  })
+  const letGo = () => {
+    if (!from) return
+    from = null
+    journey.release()
+  }
+  grab?.addEventListener('pointerup', letGo)
+  grab?.addEventListener('pointercancel', letGo)
+  grab?.addEventListener('lostpointercapture', letGo)
+  grab?.addEventListener('contextmenu', (e) => e.preventDefault())
+  const ARROWS: Record<string, [number, number]> = {
+    ArrowLeft: [-1.3, 0],
+    ArrowRight: [1.3, 0],
+    ArrowUp: [0, 1.2],
+    ArrowDown: [0, -1.2],
+    ' ': [0.8, 0.9],
+    Enter: [0.8, 0.9],
+  }
+  grab?.addEventListener('keydown', (e) => {
+    const to = ARROWS[e.key]
+    if (!to || e.altKey || e.ctrlKey || e.metaKey) return
+    e.preventDefault()
+    e.stopPropagation()
+    journey.pull(...to)
+  })
+  grab?.addEventListener('keyup', (e) => {
+    if (ARROWS[e.key]) journey.release()
+  })
+  grab?.addEventListener('blur', () => journey.release())
+
+  // keyboard: hold with Space or Enter, move with the side arrows
+  const holds = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-hold]'))
   const down = (e: KeyboardEvent) => {
-    if ((e.key === ' ' || e.key === 'Enter') && document.activeElement === hold) {
+    if (e.altKey || e.ctrlKey || e.metaKey) return
+    if ((e.key === ' ' || e.key === 'Enter') && holds.includes(document.activeElement as HTMLButtonElement)) {
       e.preventDefault()
       journey.setPressed(true)
+    } else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      journey.nudge(e.key === 'ArrowLeft' ? -1 : 1)
     }
   }
   const up = (e: KeyboardEvent) => {
     if (e.key === ' ' || e.key === 'Enter') journey.setPressed(false)
   }
   // a long touch must stay a press, not open a menu
-  hold?.addEventListener('contextmenu', (e) => e.preventDefault())
+  holds.forEach((h) => h.addEventListener('contextmenu', (e) => e.preventDefault()))
   window.addEventListener('keydown', down)
   window.addEventListener('keyup', up)
 
@@ -188,6 +285,8 @@ export function boot(): () => void {
     window.removeEventListener('keydown', down)
     window.removeEventListener('keyup', up)
     document.removeEventListener('click', onClick)
+    window.removeEventListener('hashchange', onHash)
+    system.removeEventListener('change', onSystem)
     journey.dispose()
     stage?.dispose?.()
   }

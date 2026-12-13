@@ -1,5 +1,7 @@
+import { CHAPTERS } from '../content'
 import { clamp, damp, easeIn, easeInOut, easeOut, range } from './math'
-import { floodState, framesAt } from './choreography'
+import { bounce, floodState, framesAt } from './choreography'
+import { nightAt } from './frame'
 import type { Journey } from './journey'
 
 interface ChapterEl {
@@ -25,7 +27,14 @@ export class Overlay {
   private wdth = 75
   private seesaw = 0
   private counter: HTMLElement | null
-  private hold: HTMLElement | null
+  private shown = new Map<HTMLElement, { t: number; x: number; wait: number }>()
+  private grab: HTMLElement | null
+  private night = false
+  private pulled = false
+  private holds: HTMLElement[]
+  private states: HTMLElement[]
+  private coarse = window.matchMedia('(hover: none)').matches
+  private next: HTMLButtonElement | null
   private frames = -1
   private flooded = false
   private active = -1
@@ -37,8 +46,11 @@ export class Overlay {
     this.dot = document.querySelector('.dot')
     this.navFill = document.querySelector('.nav__fill')
     this.counter = document.querySelector('[data-frames]')
-    this.hold = document.querySelector('[data-hold]')
-    this.navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-goto]'))
+    this.holds = Array.from(document.querySelectorAll<HTMLElement>('[data-hold]'))
+    this.next = document.querySelector('[data-next]')
+    this.grab = document.querySelector('[data-grab]')
+    this.states = Array.from(document.querySelectorAll<HTMLElement>('[data-state]'))
+    this.navButtons = Array.from(document.querySelectorAll<HTMLButtonElement>('.nav__item'))
     this.chapters = Array.from(document.querySelectorAll<HTMLElement>('[data-chapter]')).map((el, index, all) => ({
       el,
       index,
@@ -83,24 +95,33 @@ export class Overlay {
       let visible = 0
       c.items.forEach((item, n) => {
         const d = Number(item.dataset.in) || n
-        let t: number
-        let x: number
-        if (i === 0) {
-          t = 1
-          x = easeIn(range(J, 0.05 + d * 0.03, 0.4 + d * 0.03))
+        // the scroll only says whether the words are due; they then arrive and
+        // leave in their own time, so they never rest half drawn or faded
+        const due =
+          i === 0 ? J < 0.3 : J >= (c.last ? i + 0.14 : i - 0.04) && (c.last || J < i + 0.92)
+        let s = this.shown.get(item)
+        if (!s) this.shown.set(item, (s = { t: i === 0 && due ? 1 : 0, x: 0, wait: 0 }))
+        const dt = this.journey.dt
+        if (due) {
+          s.x = Math.max(0, s.x - dt / 0.25)
+          s.wait += dt
+          if (s.wait > d * 0.09) s.t = Math.min(1, s.t + dt / 0.6)
         } else {
-          // the last sentence waits for the body to become its point
-          const start = c.last ? i + 0.14 : i
-          t = easeOut(range(J, start + d * 0.07, start + 0.3 + d * 0.07))
-          x = c.last ? 0 : easeIn(range(J, i + 0.8 + d * 0.025, i + 0.96))
+          s.wait = 0
+          if (s.t > 0) s.x = Math.min(1, s.x + dt / 0.25)
+          if (s.x >= 1) s.t = s.x = 0
         }
         if (reduced) {
-          t = t > 0.5 ? 1 : 0
-          x = x > 0.5 ? 1 : 0
+          s.t = due ? 1 : 0
+          s.x = 0
         }
+        const t = easeOut(s.t)
+        const x = easeIn(s.x)
         visible = Math.max(visible, t * (1 - x))
         this.set(item, '--t', t.toFixed(3))
         this.set(item, '--x', x.toFixed(3))
+        // gravity's words fall and bounce into place
+        if (c.el.dataset.chapter === 'gravity') this.set(item, '--drop', (t >= 1 ? 0 : bounce(t * 0.92).height).toFixed(3))
       })
       const on = visible > 0.2
       c.el.toggleAttribute('data-active', on)
@@ -118,15 +139,30 @@ export class Overlay {
     }
 
     // ---- the flood: paper and ink trade places
-    const f = reduced ? 0 : floodState(J, this.journey.charge).total
+    const night = nightAt(J)
+    this.set(document.documentElement, '--night', night.toFixed(3))
+    if (night > 0.5 !== this.night) {
+      this.night = night > 0.5
+      document.documentElement.classList.toggle('is-night', this.night)
+    }
+    if (this.grab) {
+      const b = this.journey.body
+      const size = Math.max(120, b.r * 2.3)
+      this.set(this.grab, 'width', `${size.toFixed(0)}px`)
+      this.set(this.grab, 'height', `${size.toFixed(0)}px`)
+      this.set(this.grab, 'transform', `translate3d(${(b.x - size / 2).toFixed(0)}px, ${(b.y - size / 2).toFixed(0)}px, 0)`)
+    }
+    const f = reduced ? 0 : floodState(J).total
     this.set(document.documentElement, '--flood', f.toFixed(3))
     const flooded = f > 0.6
-    if (this.hold) this.set(this.hold, '--charge', this.journey.charge.toFixed(3))
+    for (const h of this.holds) this.set(h, '--charge', this.journey.charge.toFixed(3))
     document.documentElement.classList.toggle('is-holding', this.journey.pressed)
     if (flooded !== this.flooded) {
       this.flooded = flooded
       document.documentElement.classList.toggle('is-flooded', flooded)
     }
+
+    this.feedback()
 
     // ---- navigation
     const current = Math.min(this.chapters.length - 1, Math.floor(J + 0.02))
@@ -136,7 +172,53 @@ export class Overlay {
         if (i === current) b.setAttribute('aria-current', 'step')
         else b.removeAttribute('aria-current')
       })
+      if (this.next) {
+        const to = (current + 1) % this.chapters.length
+        this.next.dataset.goto = String(to)
+        this.next.textContent = to ? `Next: ${CHAPTERS[to].name}` : 'Back to the start'
+      }
     }
     if (this.navFill) this.set(this.navFill, '--p', (J / (this.chapters.length)).toFixed(4))
+  }
+
+  /** Say, in words and in the controls, what the visitor is doing to the form. */
+  private feedback() {
+    const j = this.journey
+    if (j.J < 5.9 || j.J > 6.9) this.pulled = false
+    const id = CHAPTERS[Math.min(CHAPTERS.length - 1, Math.floor(j.J + 0.02))].id
+    const hold = j.pressed ? (j.charge >= 1 ? 'held' : 'pressing') : j.charge > 0.02 ? 'released' : 'rest'
+    const moving = j.presence > 0.3 && (id === 'inertia' || id === 'rhythm' || (id === 'trajectory' && j.nearLine))
+    const by = j.demonstrating ? 'demo' : this.coarse ? 'finger' : 'cursor'
+    for (const el of this.states) {
+      const chapter = el.dataset.state
+      if (chapter !== id) continue
+      const holdable = chapter === 'trajectory'
+      let text = 'At rest'
+      let phase = 'rest'
+      if (chapter === 'deformation') {
+        const far = Math.hypot(j.grab.x, j.grab.y)
+        if (j.grab.on) {
+          phase = far > 1.4 ? 'held' : 'pressing'
+          text = far > 1.4 ? 'Stretched as far as it goes' : 'Holding the shape'
+          this.pulled = true
+        } else if (this.pulled) {
+          phase = 'released'
+          text = 'Let go: it sways, then settles'
+        }
+      } else if (holdable && hold !== 'rest') {
+        phase = hold
+        text = hold === 'pressing' ? 'Pressing, keep holding' : hold === 'held' ? 'Held. Let go to release' : 'Released, returning'
+      } else if (moving) {
+        phase = 'affecting'
+        const what = chapter === 'inertia' ? 'The body is following' : chapter === 'rhythm' ? 'The wave is rising to' : 'The line is parting for'
+        text = `${what} ${by === 'demo' ? 'the demonstration' : `your ${by}`}`
+      }
+      if (el.textContent !== text) el.textContent = text
+      if (el.dataset.phase !== phase) el.dataset.phase = phase
+    }
+    for (const h of this.holds) {
+      if (h.dataset.phase !== hold) h.dataset.phase = hold
+    }
+    document.documentElement.classList.toggle('is-affecting', moving)
   }
 }

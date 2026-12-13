@@ -36,7 +36,15 @@ uniform float uPress;
 uniform float uHover;
 uniform vec3 uStretchDir;
 uniform float uStretch;
+uniform vec3 uPullDir;
+uniform float uPull;
+uniform float uRipple;
+uniform float uRippleT;
+#ifdef USE_INSTANCING
+attribute float aInk;
+#endif
 
+varying float vTint;
 varying vec3 vNormal;
 varying vec3 vView;
 varying float vCavity;
@@ -59,8 +67,16 @@ vec3 deform(vec3 p, out float cavity, out float dent) {
   n += 0.12 * snoise(q * uFreq * 2.1 - vec3(uTime * uSpeed * 0.7));
   dent = dentAt(p);
   float d = n * uAmp - uPress * 0.42 * dent + uHover * 0.07 * exp((dot(p, uPoint) - 1.0) * 3.0);
+  // the ring left behind by a release, running out from where it was held
+  float c = dot(p, uPullDir);
+  float angle = acos(clamp(c, -1.0, 1.0));
+  d += uRipple * 0.03 * sin(angle * 8.0 - uRippleT * 6.0) * exp(-angle * 0.5);
   cavity = d;
   vec3 r = p * (1.0 + d);
+  // a pull draws the surface out into a neck, thinning the rest
+  float tip = exp((c - 1.0) * 3.6);
+  r *= 1.0 - 0.09 * min(uPull, 1.6) * (1.0 - c * c);
+  r += uPullDir * uPull * tip;
   // squash & stretch along the direction of travel, volume preserving
   float along = dot(r, uStretchDir);
   vec3 side = r - along * uStretchDir;
@@ -93,6 +109,10 @@ void main() {
   vView = -mv.xyz;
   vCavity = cavity;
   vDent = dent * uPress;
+  vTint = exp((dot(p, uPullDir) - 1.0) * 4.0) * clamp(uPull * 0.8, 0.0, 1.0);
+  #ifdef USE_INSTANCING
+    vTint = aInk;
+  #endif
   gl_Position = projectionMatrix * mv;
 }
 `
@@ -108,6 +128,7 @@ varying vec3 vNormal;
 varying vec3 vView;
 varying float vCavity;
 varying float vDent;
+varying float vTint;
 
 void main() {
   vec3 N = normalize(vNormal);
@@ -115,7 +136,7 @@ void main() {
   vec3 L = normalize(uLight);
   vec3 H = normalize(L + V);
 
-  vec3 base = mix(uCeramic, uInkColor, uInk);
+  vec3 base = mix(uCeramic, uInkColor, max(uInk, vTint));
   float nl = dot(N, L);
   float wrap = max((nl + 0.4) / 1.4, 0.0);
   float hemi = N.y * 0.5 + 0.5;
