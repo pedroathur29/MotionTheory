@@ -4,6 +4,7 @@ import { frameAt, nightAt } from '../engine/frame'
 import type { Journey } from '../engine/journey'
 import { clamp, damp, easeInOut, easeOut, lerp, range, vec3 } from '../engine/math'
 import { type PathFn, makePath } from '../engine/path'
+import { viewport } from '../engine/viewport'
 import { floorFragment, floorVertex, formFragment, formVertex, shadowFragment, shadowVertex, trailFragment, trailVertex } from './shaders'
 
 const CERAMIC = new THREE.Color('#f3f0ea')
@@ -135,6 +136,8 @@ export class Stage {
       powerPreference: 'high-performance',
     })
     this.renderer.setClearColor(0x000000, 0)
+    // reading shader logs stalls until each program links: only worth it while developing
+    this.renderer.debug.checkShaderErrors = import.meta.env.DEV
     const native = window.devicePixelRatio || 1
     // on a plain screen, draw a little larger than shown: cleaner edges
     this.maxDpr = Math.min(opts.coarse ? native : Math.max(native, 1.5), 2)
@@ -236,9 +239,15 @@ export class Stage {
     this.resize()
   }
 
+  /** Build the shaders before the first frame, so that frame does not stall the page. */
+  compile(): Promise<unknown> {
+    // a lost context never reports ready: do not wait for it for ever
+    const patience = new Promise((done) => window.setTimeout(done, 4000))
+    return Promise.race([this.renderer.compileAsync(this.scene, this.camera), patience])
+  }
+
   resize() {
-    const w = document.documentElement.clientWidth
-    const h = window.innerHeight
+    const { w, h } = viewport
     this.renderer.setSize(w, h, false)
     const f = frameAt(1)
     this.camera.aspect = f.aspect
@@ -263,8 +272,8 @@ export class Stage {
 
   /** World position at z = 0 under a screen point (client px). */
   screenToWorld(cx: number, cy: number, out = vec3()) {
-    const ndcX = (cx / document.documentElement.clientWidth) * 2 - 1
-    const ndcY = -((cy / window.innerHeight) * 2 - 1)
+    const ndcX = (cx / viewport.w) * 2 - 1
+    const ndcY = -((cy / viewport.h) * 2 - 1)
     return this.ndcToWorld(ndcX, ndcY, out)
   }
 
@@ -406,7 +415,8 @@ export class Stage {
     ;(fu.uStretchDir.value as THREE.Vector3).copy(this.stretchDir)
     fu.uInk.value = this.ink
     ;(fu.uInkColor.value as THREE.Color).copy(COBALT).lerp(INTENSE, easeInOut(clamp(target.flood * 1.4)))
-    j.nearLine = this.nearPath(this.pointerWorld, (v.portrait ? 0.3 : 0.2) * v.H * 1.4)
+    // only the trajectory chapter asks
+    j.nearLine = j.J > 2.9 && j.J < 4.2 && this.nearPath(this.pointerWorld, (v.portrait ? 0.3 : 0.2) * v.H * 1.4)
 
     this.updatePull(j)
     this.followWave(j)
@@ -497,8 +507,8 @@ export class Stage {
     this.form.position.y += this.tug.y * this.scale * 0.14 * here
 
     const s = this.tmpV.copy(this.form.position).project(this.camera)
-    j.body.x = ((s.x + 1) / 2) * document.documentElement.clientWidth
-    j.body.y = ((1 - s.y) / 2) * window.innerHeight
+    j.body.x = ((s.x + 1) / 2) * viewport.w
+    j.body.y = ((1 - s.y) / 2) * viewport.h
     j.body.r = (this.scale * this.frameH) / (2 * this.view.H)
   }
 
@@ -532,7 +542,7 @@ export class Stage {
     const reduced = j.reduced
     const a = this.tmpV
     let any = false
-    const tgt = vec3()
+    const tgt = this.sample
 
     for (let i = 0; i < n; i++) {
       const cur = this.echoPos[i]
@@ -570,7 +580,7 @@ export class Stage {
       this.echoes.setMatrixAt(i, this.dummy.matrix)
     }
     this.echoes.visible = any
-    this.echoes.instanceMatrix.needsUpdate = true
+    if (any) this.echoes.instanceMatrix.needsUpdate = true
     this.echoes.material.uniforms.uTime.value = time
     void t
   }

@@ -125,7 +125,8 @@ export class Overlay {
       })
       const on = visible > 0.2
       c.el.toggleAttribute('data-active', on)
-      for (const ctl of c.controls) ctl.tabIndex = on ? 0 : -1
+      const tab = on ? 0 : -1
+      for (const ctl of c.controls) if (ctl.tabIndex !== tab) ctl.tabIndex = tab
     }
 
     // ---- the frame counter of the plate

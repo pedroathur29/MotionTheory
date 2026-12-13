@@ -1,5 +1,6 @@
 import { REST_J } from '../content'
 import { clamp, damp, easeInOut, range } from './math'
+import { viewport } from './viewport'
 
 /**
  * The single source of motion. Native scroll is mapped to a continuous
@@ -89,8 +90,8 @@ export class Journey {
   }
 
   private setPointer(cx: number, cy: number) {
-    this.pointerTarget.x = (cx / document.documentElement.clientWidth) * 2 - 1
-    this.pointerTarget.y = -((cy / window.innerHeight) * 2 - 1)
+    this.pointerTarget.x = (cx / viewport.w) * 2 - 1
+    this.pointerTarget.y = -((cy / viewport.h) * 2 - 1)
     this.presenceTarget = 1
   }
 

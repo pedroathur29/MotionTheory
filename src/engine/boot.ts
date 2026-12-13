@@ -137,10 +137,16 @@ export function boot(): () => void {
   const fonts = document.fonts?.ready ?? Promise.resolve()
   if (hasWebGL()) {
     Promise.all([import('../scene/Stage'), fonts])
-      .then(([{ Stage }]) => {
+      .then(async ([{ Stage }]) => {
+        // let the page breathe between reading the library and building the scene
+        await new Promise((next) => window.setTimeout(next))
         if (disposed) return
         try {
-          stage = new Stage(canvas, { coarse })
+          const built = new Stage(canvas, { coarse })
+          await new Promise((next) => window.setTimeout(next))
+          await built.compile()
+          if (disposed) return built.dispose()
+          stage = built
         } catch {
           useFallback()
         }

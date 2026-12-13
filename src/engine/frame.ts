@@ -1,4 +1,5 @@
 import { clamp, easeInOut, lerp, range } from './math'
+import { readViewport, viewport } from './viewport'
 
 /**
  * Each movement composes the screen its own way: the words take a side, a band
@@ -31,10 +32,11 @@ const FIT: [number, number][] = [
 
 let boxes: Box[] = []
 
-const screen = () => ({ W: document.documentElement.clientWidth, H: window.innerHeight })
+const screen = () => ({ W: viewport.w, H: viewport.h })
 const aspectOf = (W: number, H: number) => (W / H < 0.9 ? 0.95 : 1.5)
 
 export function measureFrame() {
+  readViewport()
   const { W, H } = screen()
   const portrait = W / H < 0.9
   const landscape = window.matchMedia(LANDSCAPE).matches
